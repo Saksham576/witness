@@ -333,6 +333,33 @@ class SeededMistakes(unittest.TestCase):
                                   "    return pathlib.Path(request.args['p']).read_bytes()\n"}
         self.assertIn("D-S3", detectors(review(base, qualified)))
 
+    def test_request_paths_read_with_the_parser(self):
+        name, base = "    name = request.args['name']\n", {"app/up.py": "X = 1\n"}
+        sql = '    db.execute("""\n        SELECT 1\n    """, (1,))\n'
+        for want, code in (
+                (True, sql + name + "    open('u/' + name)\n"),  # reading goes on after a text over several lines
+                (False, name + sql + "\ndef fixed(name):\n    open(name)\n"),
+                (True, name + "    (UPLOADS / name).read_text()\n"),
+                (True, name + "    if (not name or\n            len(name) > 50):\n        name = 'd.txt'\n    open('u/' + name)\n"),
+                (True, name + "    p = 'u/' + \\\n        name\n    open(p)\n"),
+                (True, "    if (name := request.args['name']):\n        open(name)\n"),
+                (True, "    for f in request.files.values():\n        open('u/' + f.filename)\n"),
+                (True, "    try:\n        name = request.args['name']\n    except KeyError:\n        return\n    else:\n        open(name)\n"),
+                (True, "    open(request.get_json()['name'])\n"),
+                (False, name + "    if name:\n        name = secure_filename(name)\n    open('u/' + name)\n"),
+                (False, name + "    open('u/' + os.path.basename(name))\n"),
+                (False, "    open('u/%d.txt' % int(request.args['id']))\n"),
+                (False, name + "    # open('u/' + name)\n"),
+                (False, "    user = User.query.get(request.args['id'])\n    open(user.avatar)\n"),
+                (False, "    x = " + 'f"{' * 2000 + "\n")):  # nested this deep it can't be read, and must not stop the review
+            with self.subTest(code[:80]):
+                found = detectors(review(base, {"app/up.py": "def show(request):\n" + code}))
+                (self.assertIn if want else self.assertNotIn)("D-S3", found)
+        # cleaning removed above an open() that didn't change: the question goes on the changed line
+        before = "def show(request):\n    name = secure_filename(request.args['name'])\n    return open('u/' + name).read()\n"
+        after = before.replace("secure_filename(request.args['name'])", "request.args['name']")
+        self.assertIn("D-S3", detectors(review({"app/up.py": before}, {"app/up.py": after})))
+
     def test_request_path_review_points(self):
         base = {"app/up.py": "X = 1\n"}
         # os.path is not the tainted variable path, and a comment is not code

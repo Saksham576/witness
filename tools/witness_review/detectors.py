@@ -13,6 +13,7 @@ import urllib.error
 import urllib.request
 
 from . import langs as L
+from . import file_paths
 from . import login_cookies
 from .blocks import short
 
@@ -257,215 +258,6 @@ INSECURE = re.compile(
 # md5/sha1 are weak only where they protect something; as a cache key or a content id they're fine
 WEAK_HASH = re.compile(r"\b(md5|sha1)\(", re.I)
 PROTECTS = re.compile(r"passw|secret|token|signature|\bsign|hmac|salt|credential|\bauth|session|nonce", re.I)
-# A file path built from request input (open("uploads/" + request.args["name"])) lets a stranger
-# ask for ../../etc/passwd. secure_filename() is the usual cleaning step, so a path that goes
-# through it is left alone; a fixed path has no request input in it at all.
-REQUEST_INPUT = re.compile(r"\brequest\.(args|form|values|files|json|data|cookies|headers|GET|POST)\b")
-FILE_SINK = re.compile(r"(?<![\w.])(open|io\.open|Path|send_file|pathlib\.Path|flask\.send_file)\s*\(")
-
-
-def _string_end(text, i, quote):
-    """Index just after the string starting before i closes (or where it gives up)."""
-    while i < len(text):
-        if text[i] == "\\":
-            i += 2
-        elif text.startswith(quote, i):
-            return i + len(quote)
-        elif len(quote) == 1 and text[i] == "\n":
-            return i
-        else:
-            i += 1
-    return len(text)
-
-
-def _code_only(text):
-    """Text with string-literal contents blanked, f-string {…} expressions kept: a tainted
-    name inside 'uploads/report.txt' is letters in a fixed path, not the variable."""
-    out, i = [], 0
-    while i < len(text):
-        if text[i] == "#":  # a comment is not code: "# not request.args" taints nothing
-            j = text.find("\n", i)
-            i = len(text) if j < 0 else j
-            continue
-        m = re.match(r"(?i)([rubf]{0,3})('''|\"\"\"|'|\")", text[i:])
-        if not m:
-            out.append(text[i])
-            i += 1
-            continue
-        prefix, quote = m.group(1).lower(), m.group(2)
-        j = i + m.end()
-        if "f" not in prefix:
-            out.append("''")
-            i = _string_end(text, j, quote)
-            continue
-        out.append("''")
-        while j < len(text):
-            if text.startswith(quote, j):
-                j += len(quote)
-                break
-            if text[j] == "\\" and "r" not in prefix:
-                j += 2
-            elif text[j:j + 2] in ("{{", "}}"):
-                j += 2
-            elif text[j] == "{":
-                depth, k = 1, j + 1
-                while k < len(text) and depth:
-                    if text[k] in "'\"":
-                        q = text[k] * 3 if text.startswith(text[k] * 3, k) else text[k]
-                        k = _string_end(text, k + len(q), q)
-                    else:
-                        depth += (text[k] == "{") - (text[k] == "}")
-                        k += 1
-                out.append("{" + _code_only(text[j + 1:k - 1]) + "}")
-                j = k
-            elif len(quote) == 1 and text[j] == "\n":
-                break
-            else:
-                j += 1
-        i = j
-    return "".join(out)
-
-
-def _without_cleaning(code):
-    """Code with secure_filename(…) calls removed: what is left is what was not cleaned."""
-    while True:
-        m = re.search(r"\bsecure_filename\s*\(", code)
-        if not m:
-            return code
-        depth, i = 1, m.end()
-        while i < len(code) and depth:
-            depth += (code[i] == "(") - (code[i] == ")")
-            i += 1
-        code = code[:m.start()] + "''" + code[i:]
-
-
-def _built_from_request(code, tainted):
-    code = _without_cleaning(_code_only(code))
-    return bool(REQUEST_INPUT.search(code) or
-                any(re.search(r"(?<![\w.])%s\b" % re.escape(name), code) for name in tainted))
-
-
-def _path_arg(lines, ln, start, all_args=False):
-    """Only the sink call's first argument, from just after its '(' at start on line ln,
-    joined over up to six lines: request data elsewhere on the line is not the path.
-    Path is the exception: every argument is a path component, and so is anything
-    joined on with / after the call, so all of that is returned."""
-    text = "\n".join(lines[ln - 1:ln + 5])
-    i, depth = start, 0
-    while i < len(text):
-        c = text[i]
-        if c in "'\"":
-            q = c * 3 if text.startswith(c * 3, i) else c
-            i = _string_end(text, i + len(q), q)
-        elif c in "([{":
-            depth += 1
-            i += 1
-        elif c in ")]}":
-            if not depth:
-                break
-            depth -= 1
-            i += 1
-        elif c == "," and not depth and not all_args:
-            break
-        else:
-            i += 1
-    if all_args:  # Path('uploads') / name: the / part is path too
-        j = i + 1 if i < len(text) and text[i] == ")" else i
-        while True:
-            k = j
-            while k < len(text) and text[k] in " \t":
-                k += 1
-            if k >= len(text) or text[k] != "/":
-                break
-            depth, j = 0, k + 1
-            while j < len(text):
-                c = text[j]
-                if c in "'\"":
-                    q = c * 3 if text.startswith(c * 3, j) else c
-                    j = _string_end(text, j + len(q), q)
-                elif c in "([{":
-                    depth += 1
-                    j += 1
-                elif c in ")]}":
-                    if not depth:
-                        break
-                    depth -= 1
-                    j += 1
-                elif c in ",;\n" and not depth:
-                    break
-                else:
-                    j += 1
-            i = j
-    return text[start:i]
-
-
-def _tainted_by_line(head):
-    """Tainted names visible at each line. A name counts only inside the function that sets
-    it (module level is its own scope, a nested function sees its enclosing one), and
-    reassigning it a clean value — name = secure_filename(name) — untaints it from there.
-    A clean assignment inside a branch does not untaint: the request value may still be
-    the one that reaches the path. Wrapped assignments are read whole, and a keyword
-    argument on its own line is not an assignment."""
-    lines = head.split("\n")
-    by_line, tainted, clean, stack = {}, {0: set()}, {0: set()}, []  # stack: (indent, id, kind)
-    branches = []  # indents of if/for/while/try/… headers whose body we are inside
-    depth = 0  # open brackets carried from earlier lines (a wrapped def, a call, …)
-    triple = None  # inside a triple-quoted string: its lines are text, not code
-    for ln, line in enumerate(lines, 1):
-        if triple:
-            if triple in line:
-                triple = None
-            by_line[ln] = by_line.get(ln - 1, set())
-            continue
-        for q in ("'''", '"""'):
-            if line.count(q) % 2:
-                triple = q
-        stripped = line.strip()
-        code = _code_only(line)
-        indent = len(line.expandtabs(8)) - len(line.expandtabs(8).lstrip())
-        if stripped and not stripped.startswith("#") and not depth:
-            kind = re.match(r"(async\s+def|def|class)\s+\w+", stripped)
-            while stack and stack[-1][0] >= indent:
-                stack.pop()
-            while branches and branches[-1] >= indent:
-                branches.pop()
-            if kind:
-                stack.append((indent, ln, "class" if kind.group(1) == "class" else "def"))
-                tainted[ln], clean[ln] = set(), set()
-            elif re.match(r"(if|elif|else|for|while|try|except|finally)\b.*:\s*$", code.strip()):
-                branches.append(indent)
-        chain = []
-        for _, scope, kind in reversed(stack):
-            if kind != "def":
-                break
-            chain.append(scope)
-        if not chain:  # module level, or a class body: that scope alone
-            chain = [stack[-1][1] if stack else 0]
-        visible = set()
-        for scope in reversed(chain):  # outermost first, so a clean inner name shadows
-            visible |= tainted.get(scope, set())
-            visible -= clean.get(scope, set())
-        by_line[ln] = visible
-        if not depth and stripped and not stripped.startswith("#"):
-            m = re.match(r"\s*(\w+)\s*(?::[^=]+)?(\+?=)(?!=)(.*)$", line)
-            if m:
-                rhs = m.group(3)
-                for extra in lines[ln:ln + 5]:  # a wrapped right-hand side, read whole
-                    d = sum(_code_only(rhs).count(c) for c in "([{") - sum(_code_only(rhs).count(c) for c in ")]}")
-                    if d <= 0:
-                        break
-                    rhs += "\n" + extra
-                scope = stack[-1][1] if stack else 0
-                if _built_from_request(rhs, visible):  # os.path.join('uploads', name) carries it on
-                    tainted.setdefault(scope, set()).add(m.group(1))
-                    clean.setdefault(scope, set()).discard(m.group(1))
-                elif m.group(2) == "=" and not branches:
-                    tainted.setdefault(scope, set()).discard(m.group(1))
-                    clean.setdefault(scope, set()).add(m.group(1))
-        depth = max(0, depth + sum(code.count(c) for c in "([{") - sum(code.count(c) for c in ")]}"))
-    return by_line
-
-
 AUTH_WORDS = re.compile(
     r"(authori[sz]|authenticat|permission|isAdmin|is_admin|is_?staff|isStaff|is_?superuser|isSuperuser|has_?perm|hasPerm|"
     r"is_?owner|isOwner|can_?access|canAccess|hasRole|has_role|requireAuth|require_auth|(?:requires?|ensure|assert|check)_?(?:admin|owner|role|login)|login_required|"
@@ -770,8 +562,7 @@ def line_detectors(fc, out, moved=frozenset()):
                                "part of a comment. Is it meant?" % ("A hidden line break inside a line" if ln else "The file's encoding (%s) can hide line breaks" % code(cookie.group(1)))))
     cli = bool(re.search(r"__main__|argparse|click\.command|package main|fn main\(|cli|bin/|scripts?/", (fc.head or "") + path))
     added_text = "\n".join(t for _, t in fc.added)
-    head_lines = (fc.head or "").split("\n")
-    tainted = _tainted_by_line(fc.head or "") if lang == "python" else {}
+    from_request = file_paths.lines(fc.head, fc.added_lines) if lang == "python" and not test and "request" in (fc.head or "") else ()
     old_skips = _old_skips(fc) if test and L.SKIP_MARKER.search(added_text) else ()
     for ln, t in fc.added:
         s = t.strip()
@@ -839,19 +630,9 @@ def line_detectors(fc, out, moved=frozenset()):
                     m = w
             if m and not in_string(t, m) and not (m.group(0).startswith("verify") and _in_signature(fc, ln)):
                 out.append(finding("D-S3", "high", path, ln, "Security setting weakened: %s. Is this meant for production?" % code(s)))
-            if lang == "python":
-                for sink in FILE_SINK.finditer(t):
-                    if in_string(t, sink):
-                        continue
-                    # check the path argument alone, not the rest of the line
-                    path_sink = sink.group(1).endswith("Path")
-                    arg = _path_arg(head_lines, ln, sink.end(), path_sink) \
-                        if ln <= len(head_lines) and head_lines[ln - 1] == t else _path_arg([t], 1, sink.end(), path_sink)
-                    if _built_from_request(arg, tainted.get(ln, ())):
-                        out.append(finding("D-S3", "medium", path, ln,
-                                           "This file path is built from request input: %s. Could it point outside "
-                                           "the intended folder (../../), or is the name cleaned first?" % code(s)))
-                        break
+            if ln in from_request:
+                out.append(finding("D-S3", "medium", path, ln, "This file path is built from request input: %s. Could it point outside "
+                                   "the intended folder (../../), or is the name cleaned first?" % code(s)))
         if fc.is_migration or MIGRATION.search(path):
             if DESTRUCTIVE_SQL.search(t):
                 out.append(finding("D-O3", "critical", path, ln, "Destructive schema change: %s. Is there a backup or a way back?" % code(s)))
