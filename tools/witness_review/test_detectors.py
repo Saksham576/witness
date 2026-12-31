@@ -184,6 +184,25 @@ class SeededMistakes(unittest.TestCase):
         self.assertIn("D-S2", d)
         self.assertIn("D-S3", d)
 
+    def test_file_path_from_request_input(self):
+        base = {"app/up.py": "X = 1\n"}
+        direct = {"app/up.py": "def show(request):\n"
+                               "    return open('uploads/' + request.args['name']).read()\n"}
+        self.assertIn("D-S3", detectors(review(base, direct)))
+        via_name = {"app/up.py": "def show(request):\n"
+                                 "    name = request.args['name']\n"
+                                 "    return open('uploads/' + name).read()\n"}
+        self.assertIn("D-S3", detectors(review(base, via_name)))
+
+    def test_cleaned_or_fixed_file_path_is_not_flagged(self):
+        base = {"app/up.py": "X = 1\n"}
+        cleaned = {"app/up.py": "def show(request):\n"
+                                "    name = secure_filename(request.files['f'].filename)\n"
+                                "    return send_file('uploads/' + name)\n"}
+        self.assertNotIn("D-S3", detectors(review(base, cleaned)))
+        fixed = {"app/up.py": "def show():\n    return open('uploads/report.txt').read()\n"}
+        self.assertNotIn("D-S3", detectors(review(base, fixed)))
+
     def test_debug_statements_outside_tests(self):
         for ext, line in [("js", "debugger"), ("ts", "debugger; // stop"),
                           ("js", "if (ready) debugger;"),
