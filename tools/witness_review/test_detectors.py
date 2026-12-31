@@ -210,6 +210,47 @@ class SeededMistakes(unittest.TestCase):
         self.assertNotIn("D-S3", detectors(review(base, cleaned)))
         fixed = {"app/up.py": "def show():\n    return open('uploads/report.txt').read()\n"}
         self.assertNotIn("D-S3", detectors(review(base, fixed)))
+        recleaned = {"app/up.py": "def show(request):\n"
+                                  "    name = request.args['name']\n"
+                                  "    name = secure_filename(name)\n"
+                                  "    return open('uploads/' + name).read()\n"}
+        self.assertNotIn("D-S3", detectors(review(base, recleaned)))
+
+    def test_request_taint_stays_in_its_function(self):
+        base = {"app/up.py": "X = 1\n"}
+        other = {"app/up.py": "def show(request):\n"
+                              "    name = request.args['name']\n"
+                              "    return name\n\n"
+                              "def fixed(name):\n"
+                              "    return open('uploads/' + name).read()\n"}
+        self.assertNotIn("D-S3", detectors(review(base, other)))
+        module = {"app/up.py": "name = request.args['name']\n\n"
+                               "def fixed():\n"
+                               "    return open('uploads/name.txt').read()\n"}
+        self.assertNotIn("D-S3", detectors(review(base, module)))
+
+    def test_only_the_path_argument_is_checked(self):
+        base = {"app/up.py": "X = 1\n"}
+        written = {"app/up.py": "def save(request):\n"
+                                "    open('out.bin', 'wb').write(request.data)\n"
+                                "    open('log.txt', 'w').write(request.form['msg'])\n"}
+        self.assertNotIn("D-S3", detectors(review(base, written)))
+        # an unrelated secure_filename on the line does not clean the path
+        beside = {"app/up.py": "def show(request):\n"
+                               "    name = request.args['name']\n"
+                               "    data = open('uploads/' + name).read(); cleaned = secure_filename('x.txt')\n"
+                               "    return data\n"}
+        self.assertIn("D-S3", detectors(review(base, beside)))
+        # a tainted word inside the fixed path string is not the variable
+        literal = {"app/up.py": "def show(request):\n"
+                                "    report = request.args['report']\n"
+                                "    return open('uploads/report.txt').read()\n"}
+        self.assertNotIn("D-S3", detectors(review(base, literal)))
+        qualified = {"app/up.py": "def show(request):\n"
+                                  "    return flask.send_file(request.args['p'])\n\n"
+                                  "def other(request):\n"
+                                  "    return pathlib.Path(request.args['p']).read_bytes()\n"}
+        self.assertIn("D-S3", detectors(review(base, qualified)))
 
     def test_debug_statements_outside_tests(self):
         for ext, line in [("js", "debugger"), ("ts", "debugger; // stop"),
