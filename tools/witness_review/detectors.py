@@ -256,6 +256,34 @@ INSECURE = re.compile(
 # md5/sha1 are weak only where they protect something; as a cache key or a content id they're fine
 WEAK_HASH = re.compile(r"\b(md5|sha1)\(", re.I)
 PROTECTS = re.compile(r"passw|secret|token|signature|\bsign|hmac|salt|credential|\bauth|session|nonce", re.I)
+# A file path built from request input (open("uploads/" + request.args["name"])) lets a stranger
+# ask for ../../etc/passwd. secure_filename() is the usual cleaning step, so a path that goes
+# through it is left alone; a fixed path has no request input in it at all.
+REQUEST_INPUT = re.compile(r"\brequest\.(args|form|values|files|json|data|cookies|headers|GET|POST)\b")
+FILE_SINK = re.compile(r"(?<![\w.])(open|io\.open|Path|send_file)\s*\(")
+
+
+def _call_text(lines, ln):
+    """The call starting at line ln, joined over up to six lines until its brackets close."""
+    text, depth = "", 0
+    for line in lines[ln - 1:ln + 5]:
+        text += line + "\n"
+        depth += line.count("(") - line.count(")")
+        if depth <= 0:
+            break
+    return text
+
+
+def _tainted_names(head):
+    """Names assigned straight from request input, without secure_filename() cleaning them."""
+    names = set()
+    for line in head.split("\n"):
+        m = re.match(r"\s*(\w+)\s*=(?!=)(.*)$", line)
+        if m and REQUEST_INPUT.search(m.group(2)) and "secure_filename" not in m.group(2):
+            names.add(m.group(1))
+    return names
+
+
 AUTH_WORDS = re.compile(
     r"(authori[sz]|authenticat|permission|isAdmin|is_admin|is_?staff|isStaff|is_?superuser|isSuperuser|has_?perm|hasPerm|"
     r"is_?owner|isOwner|can_?access|canAccess|hasRole|has_role|requireAuth|require_auth|(?:requires?|ensure|assert|check)_?(?:admin|owner|role|login)|login_required|"
@@ -557,6 +585,8 @@ def line_detectors(fc, out, moved=frozenset()):
                                "part of a comment. Is it meant?" % ("A hidden line break inside a line" if ln else "The file's encoding (%s) can hide line breaks" % code(cookie.group(1)))))
     cli = bool(re.search(r"__main__|argparse|click\.command|package main|fn main\(|cli|bin/|scripts?/", (fc.head or "") + path))
     added_text = "\n".join(t for _, t in fc.added)
+    head_lines = (fc.head or "").split("\n")
+    tainted = _tainted_names(fc.head or "") if lang == "python" else set()
     old_skips = _old_skips(fc) if test and L.SKIP_MARKER.search(added_text) else ()
     for ln, t in fc.added:
         s = t.strip()
@@ -624,6 +654,14 @@ def line_detectors(fc, out, moved=frozenset()):
                     m = w
             if m and not in_string(t, m) and not (m.group(0).startswith("verify") and _in_signature(fc, ln)):
                 out.append(finding("D-S3", "high", path, ln, "Security setting weakened: %s. Is this meant for production?" % code(s)))
+            sink = FILE_SINK.search(t) if lang == "python" else None
+            if sink and not in_string(t, sink):
+                call = _call_text(head_lines, ln)
+                if "secure_filename" not in call and (REQUEST_INPUT.search(call) or
+                        any(re.search(r"\b%s\b" % re.escape(name), call) for name in tainted)):
+                    out.append(finding("D-S3", "medium", path, ln,
+                                       "This file path is built from request input: %s. Could it point outside "
+                                       "the intended folder (../../), or is the name cleaned first?" % code(s)))
         if fc.is_migration or MIGRATION.search(path):
             if DESTRUCTIVE_SQL.search(t):
                 out.append(finding("D-O3", "critical", path, ln, "Destructive schema change: %s. Is there a backup or a way back?" % code(s)))
