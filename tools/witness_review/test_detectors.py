@@ -265,6 +265,115 @@ class SeededMistakes(unittest.TestCase):
         self.assertIn("D-S2", d)
         self.assertIn("D-S3", d)
 
+    def test_file_path_from_request_input(self):
+        base = {"app/up.py": "X = 1\n"}
+        direct = {"app/up.py": "def show(request):\n"
+                               "    return open('uploads/' + request.args['name']).read()\n"}
+        self.assertIn("D-S3", detectors(review(base, direct)))
+        via_name = {"app/up.py": "def show(request):\n"
+                                 "    name = request.args['name']\n"
+                                 "    return open('uploads/' + name).read()\n"}
+        self.assertIn("D-S3", detectors(review(base, via_name)))
+        joined = {"app/up.py": "def show(request):\n"
+                               "    name = request.args['name']\n"
+                               "    path = os.path.join('uploads', name)\n"
+                               "    return open(path).read()\n"}
+        self.assertIn("D-S3", detectors(review(base, joined)))
+        fstring = {"app/up.py": "def show(request):\n"
+                                "    return open(f\"uploads/{request.args['name']}\").read()\n"}
+        self.assertIn("D-S3", detectors(review(base, fstring)))
+
+    def test_cleaned_or_fixed_file_path_is_not_flagged(self):
+        base = {"app/up.py": "X = 1\n"}
+        cleaned = {"app/up.py": "def show(request):\n"
+                                "    name = secure_filename(request.files['f'].filename)\n"
+                                "    return send_file('uploads/' + name)\n"}
+        self.assertNotIn("D-S3", detectors(review(base, cleaned)))
+        fixed = {"app/up.py": "def show():\n    return open('uploads/report.txt').read()\n"}
+        self.assertNotIn("D-S3", detectors(review(base, fixed)))
+        recleaned = {"app/up.py": "def show(request):\n"
+                                  "    name = request.args['name']\n"
+                                  "    name = secure_filename(name)\n"
+                                  "    return open('uploads/' + name).read()\n"}
+        self.assertNotIn("D-S3", detectors(review(base, recleaned)))
+
+    def test_request_taint_stays_in_its_function(self):
+        base = {"app/up.py": "X = 1\n"}
+        other = {"app/up.py": "def show(request):\n"
+                              "    name = request.args['name']\n"
+                              "    return name\n\n"
+                              "def fixed(name):\n"
+                              "    return open('uploads/' + name).read()\n"}
+        self.assertNotIn("D-S3", detectors(review(base, other)))
+        module = {"app/up.py": "name = request.args['name']\n\n"
+                               "def fixed():\n"
+                               "    return open('uploads/name.txt').read()\n"}
+        self.assertNotIn("D-S3", detectors(review(base, module)))
+
+    def test_only_the_path_argument_is_checked(self):
+        base = {"app/up.py": "X = 1\n"}
+        written = {"app/up.py": "def save(request):\n"
+                                "    open('out.bin', 'wb').write(request.data)\n"
+                                "    open('log.txt', 'w').write(request.form['msg'])\n"}
+        self.assertNotIn("D-S3", detectors(review(base, written)))
+        # an unrelated secure_filename on the line does not clean the path
+        beside = {"app/up.py": "def show(request):\n"
+                               "    name = request.args['name']\n"
+                               "    data = open('uploads/' + name).read(); cleaned = secure_filename('x.txt')\n"
+                               "    return data\n"}
+        self.assertIn("D-S3", detectors(review(base, beside)))
+        # a tainted word inside the fixed path string is not the variable
+        literal = {"app/up.py": "def show(request):\n"
+                                "    report = request.args['report']\n"
+                                "    return open('uploads/report.txt').read()\n"}
+        self.assertNotIn("D-S3", detectors(review(base, literal)))
+        qualified = {"app/up.py": "def show(request):\n"
+                                  "    return flask.send_file(request.args['p'])\n\n"
+                                  "def other(request):\n"
+                                  "    return pathlib.Path(request.args['p']).read_bytes()\n"}
+        self.assertIn("D-S3", detectors(review(base, qualified)))
+
+    def test_request_path_review_points(self):
+        base = {"app/up.py": "X = 1\n"}
+        # os.path is not the tainted variable path, and a comment is not code
+        attr = {"app/up.py": "def show(request):\n"
+                             "    path = request.args['p']\n"
+                             "    path = os.path.join('uploads', secure_filename(path))\n"
+                             "    return open(os.path.join('static', 'x.txt')).read()\n\n"
+                             "def other():\n"
+                             "    fixed = 'a.txt'  # not request.args\n"
+                             "    return open(fixed).read()\n"}
+        self.assertNotIn("D-S3", detectors(review(base, attr)))
+        # every Path component counts, including one joined with /
+        parts = {"app/up.py": "def show(request):\n"
+                              "    return Path('uploads', request.args['name']).read_bytes()\n\n"
+                              "def other(request):\n"
+                              "    return (Path('uploads') / request.args['name']).read_bytes()\n"}
+        self.assertIn("D-S3", detectors(review(base, parts)))
+        # annotated and wrapped assignments carry taint; a keyword argument does not clean it
+        wrapped = {"app/up.py": "def show(request):\n"
+                                "    name: str = request.args['name']\n"
+                                "    path = os.path.join(\n"
+                                "        'uploads', name)\n"
+                                "    render(name='x.txt')\n"
+                                "    return open(path).read()\n"}
+        self.assertIn("D-S3", detectors(review(base, wrapped)))
+        # a clean value set only in a branch does not clean the request value
+        branch = {"app/up.py": "def show(request):\n"
+                               "    name = request.args.get('name')\n"
+                               "    if not name:\n"
+                               "        name = 'default.txt'\n"
+                               "    return open('uploads/' + name).read()\n"}
+        self.assertIn("D-S3", detectors(review(base, branch)))
+        # a wrapped def signature does not end the function before its body
+        sig = {"app/up.py": "def show(\n"
+                            "        request):\n"
+                            "    name = request.args['name']\n"
+                            "    return open('uploads/' + name).read()\n\n"
+                            "def fixed(name):\n"
+                            "    return open('uploads/' + name).read()\n"}
+        self.assertIn("D-S3", detectors(review(base, sig)))
+
     def test_debug_statements_outside_tests(self):
         for ext, line in [("js", "debugger"), ("ts", "debugger; // stop"),
                           ("js", "if (ready) debugger;"),
