@@ -351,6 +351,16 @@ class SeededMistakes(unittest.TestCase):
                 (False, "    open('u/%d.txt' % int(request.args['id']))\n"),
                 (False, name + "    # open('u/' + name)\n"),
                 (False, "    user = User.query.get(request.args['id'])\n    open(user.avatar)\n"),
+                (True, "    return open(request.args['n']).name\n"),
+                (True, "    f = request.FILES['f']\n    open('u/' + f.name, 'wb')\n"),
+                (True, name + "    everyone = [name for name in ITEMS]\n    open(name)\n"),
+                (True, name + "    try:\n        name = int(name)\n    except ValueError:\n        pass\n    open(name)\n"),
+                (False, name + "    try:\n        name = int(name)\n    except ValueError:\n        abort(400)\n    open(name)\n"),
+                (False, name + "    if name not in ALLOWED:\n        abort(404)\n    open('u/' + name)\n"),
+                (False, "    open('u/' + Path(request.args['name']).name)\n"),
+                (False, "    return Path(request.files['f'].filename).suffix\n"),
+                (False, "    return request.FILES['f'].open()\n"),
+                (False, "    for n in [secure_filename(f.filename) for f in request.files.getlist('f')]:\n        open('u/' + n)\n"),
                 (False, "    x = " + 'f"{' * 2000 + "\n")):  # nested this deep it can't be read, and must not stop the review
             with self.subTest(code[:80]):
                 found = detectors(review(base, {"app/up.py": "def show(request):\n" + code}))
@@ -359,6 +369,8 @@ class SeededMistakes(unittest.TestCase):
         before = "def show(request):\n    name = secure_filename(request.args['name'])\n    return open('u/' + name).read()\n"
         after = before.replace("secure_filename(request.args['name'])", "request.args['name']")
         self.assertIn("D-S3", detectors(review({"app/up.py": before}, {"app/up.py": after})))
+        before = "def show(request):\n    name = request.args['name']\n    path = 'u/' + secure_filename(name)\n    return open(path).read()\n"
+        self.assertIn("D-S3", detectors(review({"app/up.py": before}, {"app/up.py": before.replace("secure_filename(name)", "name")})))
 
     def test_request_path_review_points(self):
         base = {"app/up.py": "X = 1\n"}
