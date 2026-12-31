@@ -193,6 +193,14 @@ class SeededMistakes(unittest.TestCase):
                                  "    name = request.args['name']\n"
                                  "    return open('uploads/' + name).read()\n"}
         self.assertIn("D-S3", detectors(review(base, via_name)))
+        joined = {"app/up.py": "def show(request):\n"
+                               "    name = request.args['name']\n"
+                               "    path = os.path.join('uploads', name)\n"
+                               "    return open(path).read()\n"}
+        self.assertIn("D-S3", detectors(review(base, joined)))
+        fstring = {"app/up.py": "def show(request):\n"
+                                "    return open(f\"uploads/{request.args['name']}\").read()\n"}
+        self.assertIn("D-S3", detectors(review(base, fstring)))
 
     def test_cleaned_or_fixed_file_path_is_not_flagged(self):
         base = {"app/up.py": "X = 1\n"}
