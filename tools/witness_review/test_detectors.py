@@ -115,6 +115,87 @@ def user_git_env():
     return {k: v for k, v in os.environ.items() if not k.startswith("GIT_CONFIG_")}
 
 class SeededMistakes(unittest.TestCase):
+    def test_login_cookie_flags(self):
+        base = {"login.py": "def login(response, value):\n    return response\n"}
+        head = {"login.py": textwrap.dedent("""\
+            def login(response, value):
+                response.set_cookie("session", value)
+                response.set_cookie("sessionid", value, httponly=True)
+                response.set_cookie(
+                    key="login", value=value, secure=True)
+                response.set_cookie("sid", value, secure=False, httponly=True)
+                return response
+            """)}
+        r = review(base, head)
+        flags = {f["line"]: f["text"] for f in r["findings"] if f["detector"] == "D-S6"}
+        self.assertEqual(set(flags), {2, 3, 4, 6})
+        self.assertIn("Secure", flags[2])
+        self.assertIn("HttpOnly", flags[2])
+        self.assertIn("Secure", flags[3])
+        self.assertNotIn("HttpOnly", flags[3])
+        self.assertIn("HttpOnly", flags[4])
+        self.assertNotIn("Secure", flags[4])
+        self.assertIn("Secure", flags[6])
+
+    def test_common_login_cookie_names(self):
+        for name in ("access_token", "refresh_token", "auth_token", "session_token", "jwt"):
+            with self.subTest(name=name):
+                head = {"login.py": 'response.set_cookie("%s", value)\n' % name}
+                self.assertIn("D-S6", detectors(review({"login.py": ""}, head)))
+
+    def test_login_cookie_with_future_expiry(self):
+        head = {"login.py": 'response.set_cookie("session", value, expires="Fri, 01 Jan 2100 00:00:00 GMT")\n'}
+        self.assertIn("D-S6", detectors(review({"login.py": ""}, head)))
+
+    def test_positive_integer_cookie_expiry(self):
+        for seconds in (1800, 1):
+            with self.subTest(seconds=seconds):
+                head = {"login.py": 'response.set_cookie("session", v, expires=%d)\n' % seconds}
+                r = review({"login.py": ""}, head)
+                hits = [f for f in r["findings"] if f["detector"] == "D-S6"]
+                self.assertEqual(len(hits), 1)
+                self.assertIn("Secure", hits[0]["text"])
+                self.assertIn("HttpOnly", hits[0]["text"])
+
+    def test_edited_login_cookie_flags(self):
+        source = textwrap.dedent("""\
+            response.set_cookie(
+                "session", value,
+                secure=True,
+                httponly=True,
+            )
+            """)
+        for head, flag in ((source.replace("secure=True", "secure=False"), "Secure"),
+                           (source.replace("    httponly=True,\n", ""), "HttpOnly")):
+            with self.subTest(flag=flag):
+                r = review({"login.py": source}, {"login.py": head})
+                hits = [f for f in r["findings"] if f["detector"] == "D-S6"]
+                self.assertEqual([f["line"] for f in hits], [1])
+                self.assertIn(flag, hits[0]["text"])
+                self.assertNotIn("HttpOnly" if flag == "Secure" else "Secure", hits[0]["text"])
+
+    def test_chained_login_cookie_points_to_method(self):
+        base = {"login.py": "reply = (make_response()\n         .prepare()\n)\n"}
+        head = {"login.py": base["login.py"].replace('\n)', '\n         .set_cookie("session", value)\n)')}
+        hits = [f for f in review(base, head)["findings"] if f["detector"] == "D-S6"]
+        self.assertEqual([f["line"] for f in hits], [3])
+
+    def test_new_copy_of_login_cookie(self):
+        cookie = 'response.set_cookie("session", value)\n'
+        base = {"login.py": "prepare()\n" + cookie}
+        head = {"login.py": cookie + base["login.py"]}
+        hits = [f for f in review(base, head)["findings"] if f["detector"] == "D-S6"]
+        self.assertEqual([f["line"] for f in hits], [1])
+
+    def test_removed_cookie_does_not_hide_a_flag_deletion(self):
+        cookie = 'response.set_cookie(\n    "session", value,\n)\n'
+        protected = cookie.replace(")\n", "    secure=True, httponly=True,\n)\n")
+        context = "setup()\nprepare()\ncheck()\n"
+        base = {"login.py": cookie + context + protected}
+        head = {"login.py": context + cookie}
+        hits = [f for f in review(base, head)["findings"] if f["detector"] == "D-S6"]
+        self.assertEqual([f["line"] for f in hits], [4])
+
     def test_clean_change_has_no_findings(self):
         r = review(PY_BASE, {"app/pay.py": PY_BASE["app/pay.py"].replace("return self.gateway.submit(request)",
                                                                           "receipt = self.gateway.submit(request)\n        return receipt")})
@@ -1343,6 +1424,52 @@ class HookRunTest(unittest.TestCase):
 
 class PrecisionTest(unittest.TestCase):
     """False alarms found on real Django and Nest changes."""
+
+    def test_protected_unrelated_or_unchanged_cookies(self):
+        base = {"login.py": 'response.set_cookie("session", value)\n'}
+        head = {"login.py": base["login.py"] + textwrap.dedent("""\
+            response.set_cookie("session", value,
+                                httponly=True, secure=True)
+            response.set_cookie("session", value, secure=True, http_only=True)
+            response.set_cookie("session", value, secure=True, http_only=policy)
+            response.set_cookie("theme", value)
+            response.set_cookie("session_count", value)
+            response.set_cookie("access_token_count", value)
+            response.set_cookie("jwt", value, secure=True, httponly=True)
+            response.set_cookie("session", value, **options)
+            response.set_cookie("sid", value, secure=is_https, httponly=True)
+            response.set_cookie("session", "", max_age=0)
+            response.set_cookie(name, value)
+            # response.set_cookie("login", value)
+            """)}
+        self.assertNotIn("D-S6", detectors(review(base, head)))
+
+    def test_expired_login_cookies(self):
+        for expiry in ("expires=0", "expires=-1", 'expires="Thu, 01 Jan 1970 00:00:00 GMT"', "max_age=-1"):
+            with self.subTest(expiry=expiry):
+                head = {"login.py": 'response.set_cookie("session", "", %s)\n' % expiry}
+                self.assertNotIn("D-S6", detectors(review({"login.py": ""}, head)))
+
+    def test_adjacent_multiline_cookie_edits(self):
+        login = 'response.set_cookie(\n    "session", value,\n)\n'
+        other = 'response.set_cookie(\n    "theme", value,\n)\n'
+        # Enough context on one side makes the diff align on the shared opening or closing line.
+        prefix, suffix = "setup()\nprepare()\ncheck()\n", "audit()\nfinish()\nclose()\n"
+        for side, alone, both in (("before", prefix + login, prefix + other + login),
+                                  ("after", login + suffix, login + other + suffix)):
+            for edit, base, head in (("add", alone, both), ("remove", both, alone)):
+                with self.subTest(side=side, edit=edit):
+                    self.assertNotIn("D-S6", detectors(review({"login.py": base}, {"login.py": head})))
+
+    def test_deletions_outside_unchanged_cookie(self):
+        cookie = 'response.set_cookie(\n    "session", value,\n)\n'
+        base = {"login.py": "prepare()\n" + cookie + "finish()\n"}
+        self.assertNotIn("D-S6", detectors(review(base, {"login.py": cookie})))
+
+    def test_unchanged_cookie_on_edited_chain(self):
+        source = 'reply = (make_response()\n         .set_cookie("session", value))\n'
+        head = source.replace("make_response()", "make_response(status=200)")
+        self.assertNotIn("D-S6", detectors(review({"login.py": source}, {"login.py": head})))
 
     JS = textwrap.dedent("""
         describe('adapter', () => {
