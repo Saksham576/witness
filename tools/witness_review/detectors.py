@@ -276,11 +276,17 @@ def _call_text(lines, ln):
 
 def _tainted_names(head):
     """Names assigned straight from request input, without secure_filename() cleaning them."""
-    names = set()
-    for line in head.split("\n"):
-        m = re.match(r"\s*(\w+)\s*=(?!=)(.*)$", line)
-        if m and REQUEST_INPUT.search(m.group(2)) and "secure_filename" not in m.group(2):
-            names.add(m.group(1))
+    names, changed = set(), True
+    while changed:  # path = os.path.join("uploads", name) carries the taint on
+        changed = False
+        for line in head.split("\n"):
+            m = re.match(r"\s*(\w+)\s*=(?!=)(.*)$", line)
+            if not m or m.group(1) in names or "secure_filename" in m.group(2):
+                continue
+            if REQUEST_INPUT.search(m.group(2)) or \
+                    any(re.search(r"\b%s\b" % re.escape(name), m.group(2)) for name in names):
+                names.add(m.group(1))
+                changed = True
     return names
 
 
