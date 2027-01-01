@@ -4,7 +4,8 @@ import warnings
 
 REQUEST = {"args", "form", "values", "files", "json", "data", "cookies", "headers", "GET", "POST", "FILES",
            "query_params", "get_json", "get_data"}
-CLEAN = {"secure_filename", "basename", "int", "float", "bool", "len", "UUID"}  # no folder can be left in what they return
+# no folder can be left in what they return
+CLEAN = {"secure_filename", "basename", "int", "float", "bool", "len", "UUID", "BytesIO", "StringIO", "safe_join"}
 OPEN = {"open", "io.open", "send_file", "flask.send_file"}
 PATH = {"Path", "pathlib.Path"}
 ON_PATH = {"open", "read_text", "read_bytes", "write_text", "write_bytes", "unlink"}
@@ -16,6 +17,7 @@ class _Reader:
     def __init__(self):
         self.hits = []  # (line, last line, lines the input came from)
         self.uploads = set()  # names that hold an uploaded file, not text
+        self.jumps = []  # for each loop around the statement being read: what held at its break and continue
 
     def upload(self, n):
         if isinstance(n, ast.Name):
@@ -35,22 +37,31 @@ class _Reader:
             return self.source(n.value, taint) if n.attr == "filename" or n.attr == "name" and self.upload(n.value) else set()
         if isinstance(n, ast.Call):
             name = ast.unparse(n.func).split(".")[-1]
-            if name in CLEAN:
+            if name in CLEAN or name in ("get", "getlist", "map") and any(  # args.get("id", type=int)
+                    ast.unparse(a).split(".")[-1] in CLEAN for a in n.args + [k.value for k in n.keywords]):
                 return set()
-            on = self.source(n.func.value, taint) if isinstance(n.func, ast.Attribute) else set()
-            on = on or self.source(n.func, taint)
+            asked = isinstance(n.func, ast.Attribute) and ast.unparse(n.func.value).split(".")[-1] != "request"
+            on = self.source(n.func.value if asked else n.func, taint)
             if on or name == "get":  # ALLOWED.get(name) looks a value up
                 return on
             return set().union(*(self.source(a, taint) for a in n.args + [k.value for k in n.keywords]))
         if isinstance(n, ast.IfExp):
+            for name in self.safe(n.test, True, taint):
+                taint = {k: v for k, v in taint.items() if k != name}
             return self.source(n.body, taint) | self.source(n.orelse, taint)
         if isinstance(n, ast.Subscript):
-            return self.source(n.value, taint)
+            return set() if self.ending(n.value) and ast.unparse(n.slice) in ("1", "-1") else self.source(n.value, taint)
         if isinstance(n, (ast.Compare, ast.Lambda)):
             return set()
         if isinstance(n, (ast.ListComp, ast.SetComp, ast.GeneratorExp)):
             return self.source(n.elt, self.inside(n, taint))
         return set().union(*(self.source(c, taint) for c in ast.iter_child_nodes(n)))
+
+    @staticmethod
+    def ending(n):
+        """Whether n splits a name at its dot: the second part, as in name, ext = os.path.splitext(name), holds no folder."""
+        name = ast.unparse(n.func).split(".")[-1] if isinstance(n, ast.Call) else ""
+        return name == "splitext" or name in ("split", "rsplit") and n.args and ast.unparse(n.args[0]) == "'.'"
 
     def inside(self, comp, taint):
         """What holds inside a comprehension, which has names of its own."""
@@ -69,6 +80,8 @@ class _Reader:
                     taint[n.id] = src | set(range(value.lineno, value.end_lineno + 1))
                     if self.upload(value):
                         self.uploads.add(n.id)
+        if self.ending(value) and isinstance(target, ast.Tuple) and isinstance(target.elts[-1], ast.Name):
+            taint.pop(target.elts[-1].id, None)
 
     def expr(self, n, taint):
         if isinstance(n, (ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp)):
@@ -90,6 +103,8 @@ class _Reader:
                 if name in OPEN:
                     src = set().union(*(self.source(a, taint) for a in n.args[:1] + [
                         k.value for k in n.keywords if k.arg in ("file", "path_or_file", "filename_or_fp")]))
+                elif isinstance(n.func, ast.Attribute) and n.func.attr == "save" and self.upload(n.func.value):
+                    src = set().union(*(self.source(a, taint) for a in n.args[:1] + [k.value for k in n.keywords if k.arg == "dst"]))
                 elif name in PATH:
                     src = self.source(n, taint)
                 elif isinstance(n.func, ast.Attribute) and n.func.attr in ON_PATH and not self.upload(n.func.value):
@@ -107,8 +122,6 @@ class _Reader:
                 own = {a.arg for a in ast.walk(s.args) if isinstance(a, ast.arg)} if hasattr(s, "args") else set()
                 self.body(s.body, {k: v for k, v in taint.items() if k not in own})
                 continue
-            blocks = [b for b in (getattr(s, f, None) for f in ("body", "orelse", "finalbody")) if b]
-            blocks += [c.body for c in getattr(s, "cases", [])]
             for c in ast.iter_child_nodes(s):
                 if isinstance(c, ast.expr):
                     self.expr(c, taint)
@@ -134,45 +147,76 @@ class _Reader:
                                     taint.update({n.id: now[n.id]} if n.id in now else {})
                     else:
                         self.bind(t, s.value, taint)
-            if isinstance(s, ast.Try):
-                body = dict(taint)
-                self.body(s.body, body)
-                start, ends = self.either([taint, body]), []  # an except runs after some or all of the try
-                for b in [h.body for h in s.handlers] + [s.orelse]:
-                    end = dict(body if b is s.orelse else start)
-                    self.body(b, end)
-                    ends += [] if self.leaves(b) else [end]
-                self.body(s.finalbody, self.either([start] + ends))
-                taint.clear()
-                taint.update(self.either(ends))
-            elif blocks:  # a block may not run, unless there is an else: what was true before it can still hold
-                always = isinstance(s, (ast.With, ast.AsyncWith)) or isinstance(s, ast.If) and s.orelse
-                ends, test = [] if always else [dict(taint)], getattr(s, "test", None)
-                if isinstance(s, ast.If) and ends:
-                    if isinstance(test, ast.Name):
-                        ends[0].pop(test.id, None)  # if name: skipped, so name is empty
-                    elif isinstance(test, ast.Compare) and isinstance(test.ops[0], ast.NotIn) and self.leaves(s.body):
-                        ends[0].pop(ast.unparse(test.left), None)  # if name not in ALLOWED: abort(404)
-                for b in blocks:
-                    end = dict(taint)
-                    self.body(b, end)
-                    ends += [] if self.leaves(b) else [end]
-                taint.clear()
-                taint.update(self.either(ends))
+            elif isinstance(s, ast.Assert):
+                for name in self.safe(s.test, True, taint):
+                    taint.pop(name, None)
+            if isinstance(s, (ast.Try, getattr(ast, "TryStar", ast.Try))):
+                self.attempt(s, taint)
+            elif hasattr(s, "body") or hasattr(s, "cases"):
+                self.branches(s, taint)
+            if isinstance(s, (ast.Break, ast.Continue)) and self.jumps:
+                self.jumps[-1].append(dict(taint))
+            if isinstance(s, (ast.Return, ast.Raise, ast.Break, ast.Continue)) or isinstance(s, ast.Expr) and isinstance(
+                    s.value, ast.Call) and ast.unparse(s.value.func) in ("abort", "flask.abort", "sys.exit"):
+                taint.clear()  # what follows never runs after this
 
-    @staticmethod
-    def leaves(block):
-        """Whether what follows the block never runs after it."""
-        last = block[-1] if block else None
-        return isinstance(last, (ast.Return, ast.Raise)) or isinstance(last, ast.Expr) and isinstance(
-            last.value, ast.Call) and ast.unparse(last.value.func) in ("abort", "flask.abort", "sys.exit")
+    def after(self, stmts, taint):
+        end = dict(taint)
+        self.body(stmts, end)
+        return end
+
+    def attempt(self, s, taint):
+        """try: an except runs after some or all of the body."""
+        steps = [dict(taint)]
+        for b in s.body:
+            steps.append(self.after([b], steps[-1]))
+        start = self.either(steps)
+        ends = [self.after(h.body, start) for h in s.handlers] + [self.after(s.orelse, steps[-1])]
+        last = self.after(s.finalbody, self.either([start] + ends))
+        taint.clear()
+        taint.update(self.either(ends))
+        for n in (n for b in s.finalbody for n in ast.walk(b)):
+            if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store):
+                taint.pop(n.id, None)
+                taint.update({n.id: last[n.id]} if n.id in last else {})
+
+    def branches(self, s, taint):
+        """if, loops, with and match: a block may not run, unless there is an else."""
+        test, loop = getattr(s, "test", None), isinstance(s, (ast.For, ast.AsyncFor, ast.While))
+        blocks = [(getattr(s, "body", []), True), (getattr(s, "orelse", []), False)]
+        blocks += [(c.body, None) for c in getattr(s, "cases", [])]
+        if isinstance(s, (ast.With, ast.AsyncWith)) and "suppress" not in ast.unparse(s.items[0]):
+            blocks = blocks[:1]
+        if loop:
+            self.jumps.append([])
+        ends = []
+        for block, yes in blocks:
+            end = dict(taint)
+            for name in self.safe(test, yes, taint):
+                end.pop(name, None)
+            ends.append(self.after(block, end))
+        taint.clear()
+        taint.update(self.either(ends + (self.jumps.pop() if loop else [])))
+
+    def safe(self, test, yes, taint):
+        """What can't be a path of the user's choice once the test came out as yes: empty, or on a list."""
+        if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
+            return self.safe(test.operand, not yes, taint)
+        if isinstance(test, ast.BoolOp) and isinstance(test.op, ast.And) == yes:
+            return [n for t in test.values for n in self.safe(t, yes, taint)]
+        if isinstance(test, ast.Name):
+            return [] if yes else [test.id]
+        if isinstance(test, ast.Compare) and len(test.ops) == 1 and isinstance(
+                test.ops[0], (ast.In, ast.Eq) if yes else (ast.NotIn, ast.NotEq)) and not self.source(test.comparators[0], taint):
+            return [ast.unparse(test.left)]
+        return []
 
     @staticmethod
     def either(ends):
         out = {}
         for end in ends:
             for k, v in end.items():
-                out[k] = out.get(k, set()) | v
+                out[k] = v if out.get(k, v) is v else out[k] | v  # copying each time is slow with many names
         return out
 
 
@@ -182,7 +226,7 @@ def lines(source, added):
         reader = _Reader()
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")  # the change's own code, such as "\\d", isn't ours to warn about
-            tree = ast.parse(source)
+            tree = ast.parse(source.lstrip("\ufeff"))
         reader.body(tree.body, {})
     except (SyntaxError, ValueError, RecursionError, MemoryError):
         return []  # not Python this version can read
