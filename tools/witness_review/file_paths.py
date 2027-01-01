@@ -16,15 +16,31 @@ class _Reader:
 
     def __init__(self):
         self.hits = []  # (line, last line, lines the input came from)
-        self.uploads = set()  # names that hold an uploaded file, not text
         self.jumps = []  # for each loop around the statement being read: what held at its break and continue
 
-    def upload(self, n):
+    def upload(self, n, taint):
+        """Whether n is an uploaded file, not text. A name that holds one is in taint a second time, as "name/"."""
         if isinstance(n, ast.Name):
-            return n.id in self.uploads
+            return n.id + "/" in taint
         if isinstance(n, ast.Attribute):
-            return n.attr in ("files", "FILES") or n.attr in ("get", "getlist", "values") and self.upload(n.value)
-        return isinstance(n, (ast.Subscript, ast.Call)) and self.upload(n.value if isinstance(n, ast.Subscript) else n.func)
+            return n.attr in ("files", "FILES") or n.attr in ("get", "getlist", "values", "items") and self.upload(n.value, taint)
+        if isinstance(n, (ast.ListComp, ast.GeneratorExp)):  # [f for f in files if f.filename]
+            return ast.unparse(n.elt) == ast.unparse(n.generators[0].target) and self.upload(n.generators[0].iter, taint)
+        if isinstance(n, ast.Call) and ast.unparse(n.func) in ("enumerate", "zip", "list", "sorted", "reversed"):
+            return any(self.upload(a, taint) for a in n.args)
+        if isinstance(n, (ast.IfExp, ast.BoolOp)):
+            return any(self.upload(c, taint) for c in ([n.body, n.orelse] if isinstance(n, ast.IfExp) else n.values))
+        return isinstance(n, (ast.Subscript, ast.Call)) and self.upload(n.value if isinstance(n, ast.Subscript) else n.func, taint)
+
+    @staticmethod
+    def without(taint, names):
+        return {k: v for k, v in taint.items() if k.rstrip("/") not in names} if names else taint
+
+    @staticmethod
+    def copy(name, held, taint):
+        for k in (name, name + "/"):
+            taint.pop(k, None)
+            taint.update({k: held[k]} if k in held else {})
 
     def source(self, n, taint):
         """The lines request input reaches n from; empty when it can't."""
@@ -34,7 +50,7 @@ class _Reader:
             if n.attr in REQUEST and ast.unparse(n.value).split(".")[-1] == "request":
                 return {n.lineno}
             # user.avatar isn't the input, and Path(name).name has no folder left
-            return self.source(n.value, taint) if n.attr == "filename" or n.attr == "name" and self.upload(n.value) else set()
+            return self.source(n.value, taint) if n.attr == "filename" or n.attr == "name" and self.upload(n.value, taint) else set()
         if isinstance(n, ast.Call):
             name = ast.unparse(n.func).split(".")[-1]
             if name in CLEAN or name in ("get", "getlist", "map") and any(  # args.get("id", type=int)
@@ -46,9 +62,8 @@ class _Reader:
                 return on
             return set().union(*(self.source(a, taint) for a in n.args + [k.value for k in n.keywords]))
         if isinstance(n, ast.IfExp):
-            for name in self.safe(n.test, True, taint):
-                taint = {k: v for k, v in taint.items() if k != name}
-            return self.source(n.body, taint) | self.source(n.orelse, taint)
+            return set().union(*(self.source(c, self.without(taint, self.safe(n.test, yes, taint)))
+                                 for c, yes in ((n.body, True), (n.orelse, False))))
         if isinstance(n, ast.Subscript):
             return set() if self.ending(n.value) and ast.unparse(n.slice) in ("1", "-1") else self.source(n.value, taint)
         if isinstance(n, (ast.Compare, ast.Lambda)):
@@ -59,7 +74,7 @@ class _Reader:
 
     @staticmethod
     def ending(n):
-        """Whether n splits a name at its dot: the second part, as in name, ext = os.path.splitext(name), holds no folder."""
+        """Whether n splits a name at its dot: the second part, as in name, ext = os.path.splitext(name), is the extension."""
         name = ast.unparse(n.func).split(".")[-1] if isinstance(n, ast.Call) else ""
         return name == "splitext" or name in ("split", "rsplit") and n.args and ast.unparse(n.args[0]) == "'.'"
 
@@ -68,32 +83,46 @@ class _Reader:
         taint = dict(taint)
         for g in comp.generators:
             self.bind(g.target, g.iter, taint)
+            for test in g.ifs:
+                taint = self.without(taint, self.safe(test, True, taint))
         return taint
 
     def bind(self, target, value, taint):
-        src = self.source(value, taint) if value else set()
+        src, held = (self.source(value, taint), self.upload(value, taint)) if value else (set(), False)
         for n in ast.walk(target):
             if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store):
                 taint.pop(n.id, None)
-                self.uploads.discard(n.id)
+                taint.pop(n.id + "/", None)
                 if src:
                     taint[n.id] = src | set(range(value.lineno, value.end_lineno + 1))
-                    if self.upload(value):
-                        self.uploads.add(n.id)
+                    if held:
+                        taint[n.id + "/"] = set()
         if self.ending(value) and isinstance(target, ast.Tuple) and isinstance(target.elts[-1], ast.Name):
             taint.pop(target.elts[-1].id, None)
+        if isinstance(target, ast.Tuple) and isinstance(value, ast.Call) and ast.unparse(value.func) == "enumerate":
+            taint.pop(getattr(target.elts[0], "id", None), None)  # the number
 
     def expr(self, n, taint):
         if isinstance(n, (ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp)):
             taint = self.inside(n, taint)
         elif isinstance(n, ast.Lambda):
-            taint = {k: v for k, v in taint.items() if k not in {a.arg for a in ast.walk(n.args) if isinstance(a, ast.arg)}}
+            taint = self.without(taint, {a.arg for a in ast.walk(n.args) if isinstance(a, ast.arg)})
+        now = taint
         for c in ast.iter_child_nodes(n):
             if isinstance(n, ast.Attribute) and n.attr in ("name", "stem", "suffix") and isinstance(c, ast.Call) and ast.unparse(c.func) in PATH:
                 for a in c.args:  # Path(name).suffix opens nothing
                     self.expr(a, taint)
+            elif isinstance(n, ast.IfExp) and c is not n.test:  # open(name) if name in ALLOWED else None
+                self.expr(c, self.without(taint, self.safe(n.test, c is n.body, taint)))
+            elif isinstance(n, ast.BoolOp):  # name in ALLOWED and open(name)
+                self.expr(c, now)
+                now = self.without(now, self.safe(c, isinstance(n.op, ast.And), now)) if isinstance(c, ast.expr) else now
             else:
                 self.expr(c, taint)
+        if isinstance(n, ast.BoolOp) and now is not taint:  # method == "POST" and (f := ...): f holds after it too
+            for w in ast.walk(n):
+                if isinstance(w, ast.NamedExpr):
+                    self.copy(w.target.id, now, taint)
         if isinstance(n, ast.NamedExpr):
             self.bind(n.target, n.value, taint)
         else:
@@ -103,11 +132,11 @@ class _Reader:
                 if name in OPEN:
                     src = set().union(*(self.source(a, taint) for a in n.args[:1] + [
                         k.value for k in n.keywords if k.arg in ("file", "path_or_file", "filename_or_fp")]))
-                elif isinstance(n.func, ast.Attribute) and n.func.attr == "save" and self.upload(n.func.value):
+                elif isinstance(n.func, ast.Attribute) and n.func.attr == "save" and self.upload(n.func.value, taint):
                     src = set().union(*(self.source(a, taint) for a in n.args[:1] + [k.value for k in n.keywords if k.arg == "dst"]))
                 elif name in PATH:
                     src = self.source(n, taint)
-                elif isinstance(n.func, ast.Attribute) and n.func.attr in ON_PATH and not self.upload(n.func.value):
+                elif isinstance(n.func, ast.Attribute) and n.func.attr in ON_PATH and not self.upload(n.func.value, taint):
                     src = self.source(n.func.value, taint)
             elif isinstance(n, ast.BinOp) and isinstance(n.op, ast.Div) and any(
                     isinstance(c, ast.Call) and ast.unparse(c.func) in PATH for c in ast.walk(n.left)):
@@ -120,7 +149,7 @@ class _Reader:
         for s in stmts:
             if isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                 own = {a.arg for a in ast.walk(s.args) if isinstance(a, ast.arg)} if hasattr(s, "args") else set()
-                self.body(s.body, {k: v for k, v in taint.items() if k not in own})
+                self.body(s.body, dict(self.without(taint, own)))
                 continue
             for c in ast.iter_child_nodes(s):
                 if isinstance(c, ast.expr):
@@ -143,8 +172,7 @@ class _Reader:
                             self.bind(x, v, now)
                             for n in ast.walk(x):
                                 if isinstance(n, ast.Name):
-                                    taint.pop(n.id, None)
-                                    taint.update({n.id: now[n.id]} if n.id in now else {})
+                                    self.copy(n.id, now, taint)
                     else:
                         self.bind(t, s.value, taint)
             elif isinstance(s, ast.Assert):
@@ -177,8 +205,7 @@ class _Reader:
         taint.update(self.either(ends))
         for n in (n for b in s.finalbody for n in ast.walk(b)):
             if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store):
-                taint.pop(n.id, None)
-                taint.update({n.id: last[n.id]} if n.id in last else {})
+                self.copy(n.id, last, taint)
 
     def branches(self, s, taint):
         """if, loops, with and match: a block may not run, unless there is an else."""
